@@ -31,8 +31,6 @@ static void send_bytes_cb(uint8_t *bytes, uint32_t bytes_len)
 }
 
 struct ExpectedFrame {
-        uint16_t frame_id = 0;
-        uint16_t frame_type = 0;
         uint16_t payload_len = 0;
         const uint8_t *payload = nullptr;
         int seen = 0;
@@ -42,33 +40,26 @@ struct ExpectedFrame {
 static ExpectedFrame g_expected;
 static bool g_print_frames = false;
 
-static void frame_cb(uint16_t frame_id, uint16_t frame_type,
-                     uint16_t payload_len, uint8_t *payload)
+static void frame_cb(uint16_t payload_len, uint8_t *payload)
 {
         if (g_print_frames) {
-                std::printf("%04x %04x ", static_cast<unsigned>(frame_id),
-                            static_cast<unsigned>(frame_type));
+                std::printf("%u", static_cast<unsigned>(payload_len));
                 for (uint16_t i = 0; i < payload_len; i++)
-                        std::printf("%02x", payload[i]);
+                        std::printf("%s%02x", i ? "" : " ", payload[i]);
                 std::printf("\n");
                 return;
         }
 
         g_expected.seen++;
-        if (frame_id != g_expected.frame_id ||
-            frame_type != g_expected.frame_type ||
-            payload_len != g_expected.payload_len ||
+        if (payload_len != g_expected.payload_len ||
             (payload_len != 0 &&
              std::memcmp(payload, g_expected.payload, payload_len) != 0)) {
                 g_expected.failed = true;
         }
 }
 
-static void dummy_frame_cb(uint16_t frame_id, uint16_t frame_type,
-                           uint16_t payload_len, uint8_t *payload)
+static void dummy_frame_cb(uint16_t payload_len, uint8_t *payload)
 {
-        (void)frame_id;
-        (void)frame_type;
         (void)payload_len;
         (void)payload;
 }
@@ -108,18 +99,105 @@ static void test_encode_one(const struct test_vector &vector)
                                 nullptr, 0, tx_ptr, tx_len);
                         CHECK(context.is_valid());
                         CHECK(context.is_tx_valid());
-                        CHECK(context.send_frame(vector.frame_id, vector.frame_type,
-                                                 vector.payload_len, vector.payload));
+                        CHECK(context.send_frame(vector.payload_len, vector.payload));
 
                         if (g_capture.size() != vector.encoded_len ||
                             (vector.encoded_len != 0 &&
                              std::memcmp(g_capture.data(), vector.encoded,
                                          vector.encoded_len) != 0)) {
                                 std::fprintf(stderr,
-                                             "encode mismatch id=%04x type=%04x len=%u "
+                                             "encode mismatch len=%u "
                                              "mode=%d tx_buf_len=%u got=%zu want=%u\n",
-                                             static_cast<unsigned>(vector.frame_id),
-                                             static_cast<unsigned>(vector.frame_type),
+                                             static_cast<unsigned>(vector.payload_len),
+                                             static_cast<int>(mode),
+                                             static_cast<unsigned>(tx_len),
+                                             g_capture.size(),
+                                             static_cast<unsigned>(vector.encoded_len));
+                                g_failures++;
+                        }
+                }
+        }
+}
+
+static void test_streaming_one(const struct test_vector &vector)
+{
+        static const uint32_t buffer_sizes[] = {1, 16};
+        static const TxMode modes[] = {TX_MODE_BYTE, TX_MODE_BUFFERED, TX_MODE_BOTH};
+        uint8_t tx_buf[16];
+
+        for (std::size_t i = 0; i < sizeof(buffer_sizes) / sizeof(buffer_sizes[0]); i++) {
+                for (TxMode mode : modes) {
+                        if (mode == TX_MODE_BYTE && i != 0)
+                                continue;
+
+                        uint32_t tx_len = (mode == TX_MODE_BYTE) ? 0 : buffer_sizes[i];
+                        uint8_t *tx_ptr = tx_len ? tx_buf : nullptr;
+                        g_capture.clear();
+
+                        wirelet::Handler context(
+                                nullptr,
+                                (mode == TX_MODE_BYTE || mode == TX_MODE_BOTH)
+                                        ? send_byte_cb : nullptr,
+                                (mode == TX_MODE_BUFFERED || mode == TX_MODE_BOTH)
+                                        ? send_bytes_cb : nullptr,
+                                nullptr, 0, tx_ptr, tx_len);
+                        CHECK(context.is_valid());
+                        CHECK(context.start_frame(vector.payload_len));
+                        CHECK(!context.start_frame(vector.payload_len));
+
+                        if (vector.payload_len == 0) {
+                                std::size_t before = g_capture.size();
+                                CHECK(context.add_data(nullptr, 0));
+                                CHECK(!context.add_data(
+                                        reinterpret_cast<const uint8_t *>("x"), 1));
+                                CHECK(g_capture.size() == before);
+                                CHECK(context.end_frame());
+                        } else {
+                                std::size_t before = g_capture.size();
+
+                                CHECK(!context.end_frame());
+                                CHECK(g_capture.size() == before);
+
+                                before = g_capture.size();
+                                CHECK(!context.add_data(nullptr, 1));
+                                CHECK(g_capture.size() == before);
+
+                                before = g_capture.size();
+                                CHECK(!context.add_data(
+                                        vector.payload,
+                                        static_cast<uint32_t>(vector.payload_len) + 1u));
+                                CHECK(g_capture.size() == before);
+
+                                CHECK(context.add_data(vector.payload, 1));
+                                if (vector.payload_len > 1) {
+                                        before = g_capture.size();
+                                        CHECK(!context.end_frame());
+                                        CHECK(g_capture.size() == before);
+                                }
+
+                                std::size_t offset = 1;
+                                while (offset < vector.payload_len) {
+                                        uint32_t chunk = static_cast<uint32_t>(
+                                                min_size(5, vector.payload_len - offset));
+                                        CHECK(context.add_data(vector.payload + offset,
+                                                               chunk));
+                                        offset += chunk;
+                                }
+                                CHECK(context.end_frame());
+                        }
+
+                        std::size_t before = g_capture.size();
+                        CHECK(!context.end_frame());
+                        CHECK(!context.add_data(nullptr, 0));
+                        CHECK(g_capture.size() == before);
+
+                        if (g_capture.size() != vector.encoded_len ||
+                            (vector.encoded_len != 0 &&
+                             std::memcmp(g_capture.data(), vector.encoded,
+                                         vector.encoded_len) != 0)) {
+                                std::fprintf(stderr,
+                                             "streaming encode mismatch len=%u "
+                                             "mode=%d tx_buf_len=%u got=%zu want=%u\n",
                                              static_cast<unsigned>(vector.payload_len),
                                              static_cast<int>(mode),
                                              static_cast<unsigned>(tx_len),
@@ -137,8 +215,6 @@ static void test_decode_one(const struct test_vector &vector)
         std::vector<uint8_t> rx_buf(rx_len);
 
         g_expected = ExpectedFrame{};
-        g_expected.frame_id = vector.frame_id;
-        g_expected.frame_type = vector.frame_type;
         g_expected.payload_len = vector.payload_len;
         g_expected.payload = vector.payload;
         g_print_frames = false;
@@ -166,6 +242,7 @@ static void test_vectors(const char *path)
         }
         for (uint32_t i = 0; i < vectors.count; i++) {
                 test_encode_one(vectors.items[i]);
+                test_streaming_one(vectors.items[i]);
                 test_decode_one(vectors.items[i]);
         }
         std::fprintf(stderr, "C++: checked %u vectors\n",
@@ -183,7 +260,10 @@ static void test_config(void)
                 CHECK(!none.is_valid());
                 CHECK(!none.is_tx_valid());
                 CHECK(!none.is_rx_valid());
-                CHECK(!none.send_frame(1, 2, 0, nullptr));
+                CHECK(!none.send_frame(0, nullptr));
+                CHECK(!none.start_frame(0));
+                CHECK(!none.add_data(nullptr, 0));
+                CHECK(!none.end_frame());
                 CHECK(!none.poll_bytes(nullptr, 0));
         }
         {
@@ -192,7 +272,10 @@ static void test_config(void)
                 CHECK(rx_only.is_valid());
                 CHECK(rx_only.is_rx_valid());
                 CHECK(!rx_only.is_tx_valid());
-                CHECK(!rx_only.send_frame(1, 2, 0, nullptr));
+                CHECK(!rx_only.send_frame(0, nullptr));
+                CHECK(!rx_only.start_frame(0));
+                CHECK(!rx_only.add_data(nullptr, 0));
+                CHECK(!rx_only.end_frame());
                 CHECK(rx_only.poll_bytes(nullptr, 0));
         }
         {
@@ -201,7 +284,27 @@ static void test_config(void)
                 CHECK(tx_byte.is_valid());
                 CHECK(tx_byte.is_tx_valid());
                 CHECK(!tx_byte.is_rx_valid());
-                CHECK(tx_byte.send_frame(1, 2, 0, nullptr));
+                CHECK(tx_byte.send_frame(0, nullptr));
+                g_capture.clear();
+                CHECK(tx_byte.start_frame(1));
+                CHECK(tx_byte.add_data(
+                        reinterpret_cast<const uint8_t *>("a"), 1));
+                CHECK(tx_byte.end_frame());
+                CHECK(!tx_byte.end_frame());
+                g_capture.clear();
+                CHECK(tx_byte.start_frame(1));
+                CHECK(tx_byte.add_data(
+                        reinterpret_cast<const uint8_t *>("a"), 1));
+                tx_byte.reset();
+                CHECK(!tx_byte.end_frame());
+                CHECK(!tx_byte.add_data(
+                        reinterpret_cast<const uint8_t *>("b"), 1));
+                g_capture.clear();
+                CHECK(tx_byte.start_frame(1));
+                CHECK(tx_byte.add_data(
+                        reinterpret_cast<const uint8_t *>("a"), 1));
+                CHECK(tx_byte.end_frame());
+                CHECK(!g_capture.empty());
                 CHECK(!tx_byte.poll_bytes(nullptr, 0));
         }
         {
@@ -211,8 +314,8 @@ static void test_config(void)
                 CHECK(tx_buffered.is_valid());
                 CHECK(tx_buffered.is_tx_valid());
                 CHECK(!tx_buffered.is_rx_valid());
-                CHECK(tx_buffered.send_frame(1, 2, 0, nullptr));
-                CHECK(!tx_buffered.send_frame(1, 2, 1, nullptr));
+                CHECK(tx_buffered.send_frame(0, nullptr));
+                CHECK(!tx_buffered.send_frame(1, nullptr));
         }
         {
                 wirelet::Handler both(dummy_frame_cb, send_byte_cb, send_bytes_cb,
@@ -221,8 +324,8 @@ static void test_config(void)
                 CHECK(both.is_valid());
                 CHECK(both.is_tx_valid());
                 CHECK(both.is_rx_valid());
-                CHECK(both.send_frame(0xFFFF, 0xFFFF, 0, nullptr));
-                CHECK(!both.send_frame(1, 2, 1, nullptr));
+                CHECK(both.send_frame(0, nullptr));
+                CHECK(!both.send_frame(1, nullptr));
                 both.reset();
         }
         {
@@ -270,13 +373,10 @@ static void test_max_payload(void)
                                 (mode == TX_MODE_BUFFERED || mode == TX_MODE_BOTH)
                                         ? send_bytes_cb : nullptr,
                                 nullptr, 0, tx_ptr, tx_len);
-                        CHECK(context.send_frame(0x1234, 0xABCD,
-                                                 payload_len, payload.data()));
+                        CHECK(context.send_frame(payload_len, payload.data()));
                         CHECK(g_capture.size() > payload_len);
 
                         g_expected = ExpectedFrame{};
-                        g_expected.frame_id = 0x1234;
-                        g_expected.frame_type = 0xABCD;
                         g_expected.payload_len = payload_len;
                         g_expected.payload = payload.data();
                         g_print_frames = false;

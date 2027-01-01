@@ -39,10 +39,6 @@ extern "C" {
 
 enum wirelet_state {
         WIRELET_STATE_HEADER,
-        WIRELET_STATE_ID0,
-        WIRELET_STATE_ID1,
-        WIRELET_STATE_TYPE0,
-        WIRELET_STATE_TYPE1,
         WIRELET_STATE_LEN0,
         WIRELET_STATE_LEN1,
         WIRELET_STATE_PAYLOAD,
@@ -53,7 +49,7 @@ enum wirelet_state {
         WIRELET_STATE_END,
 };
 
-typedef void (*wirelet_handle_frame)(uint16_t id, uint16_t type, uint16_t payload_len, uint8_t *payload);
+typedef void (*wirelet_handle_frame)(uint16_t payload_len, uint8_t *payload);
 typedef void (*wirelet_send_byte)(uint8_t byte);
 typedef void (*wirelet_send_bytes)(uint8_t *bytes, uint32_t bytes_len);
 
@@ -62,8 +58,6 @@ struct wirelet_context {
         uint8_t *rx_frame_buf;
         uint32_t rx_buf_offset;
         uint32_t rx_buf_len;
-        uint16_t rx_frame_id;
-        uint16_t rx_frame_type;
         uint16_t rx_frame_len;
         uint32_t rx_frame_crc;
         uint32_t rx_crc;
@@ -72,6 +66,12 @@ struct wirelet_context {
         uint8_t *tx_buf;
         uint32_t tx_buf_offset;
         uint32_t tx_buf_len;
+        uint32_t crc;
+        uint8_t header_count;
+        uint16_t tx_frame_len;
+        uint32_t tx_data_len;
+        bool tx_frame_active;
+        bool tx_use_buffer;
 
         wirelet_handle_frame handle_frame;
         wirelet_send_byte send_byte;
@@ -90,11 +90,17 @@ bool wirelet_context_init(struct wirelet_context *context,
 
 bool wirelet_context_reset(struct wirelet_context *context);
 
+bool wirelet_start_frame(struct wirelet_context *context, uint16_t payload_len);
+
+bool wirelet_add_data(struct wirelet_context *context,
+                      const uint8_t *data,
+                      uint32_t data_len);
+
+bool wirelet_end_frame(struct wirelet_context *context);
+
 bool wirelet_send_frame(struct wirelet_context *context,
-                    uint16_t frame_id,
-                    uint16_t frame_type,
-                    uint16_t frame_len,
-                    const uint8_t *frame);
+                    uint16_t payload_len,
+                    const uint8_t *payload);
 
 void wirelet_poll_byte(struct wirelet_context *context, uint8_t byte);
 

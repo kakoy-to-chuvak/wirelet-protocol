@@ -21,11 +21,9 @@ All multi-byte fields are transmitted in **big-endian** order.
 | Field          | Size       | Description                                      |
 |----------------|------------|--------------------------------------------------|
 | Preamble       | 3 bytes    | `0xAA 0xAA 0xAA`                                 |
-| Frame ID       | 2 bytes    | Application-defined `uint16_t`                   |
-| Frame type     | 2 bytes    | Application-defined `uint16_t`                   |
 | Payload length | 2 bytes    | Number of payload bytes, `0..65535`              |
 | Payload        | N bytes    | Application data                                 |
-| CRC-32         | 4 bytes    | CRC over ID, type, length and payload            |
+| CRC-32         | 4 bytes    | CRC over length and payload                      |
 | End            | 1 byte     | `0x55`                                           |
 
 The CRC is standard CRC-32/ISO-HDLC, compatible with `zlib.crc32` and Python's
@@ -140,11 +138,8 @@ static void uart_write_byte(uint8_t byte)
     (void)byte; /* write one byte to the UART */
 }
 
-static void on_frame(uint16_t id, uint16_t type,
-                     uint16_t payload_len, uint8_t *payload)
+static void on_frame(uint16_t payload_len, uint8_t *payload)
 {
-    (void)id;
-    (void)type;
     (void)payload_len;
     (void)payload;
     /* Handle the complete, CRC-checked frame here. */
@@ -166,8 +161,7 @@ void wirelet_send_example(void)
 {
     const uint8_t payload[] = {0x01, 0x02, 0x03};
 
-    (void)wirelet_send_frame(&link, 0x0001, 0x0002,
-                             sizeof payload, payload);
+    (void)wirelet_send_frame(&link, sizeof payload, payload);
 }
 
 void wirelet_receive_byte(uint8_t byte)
@@ -205,11 +199,8 @@ static void uart_write_byte(uint8_t byte)
     (void)byte; // write one byte to the UART
 }
 
-static void on_frame(uint16_t id, uint16_t type,
-                     uint16_t payload_len, uint8_t *payload)
+static void on_frame(uint16_t payload_len, uint8_t *payload)
 {
-    (void)id;
-    (void)type;
     (void)payload_len;
     (void)payload;
     // Handle the complete, CRC-checked frame here.
@@ -233,8 +224,7 @@ void wirelet_send_example()
 {
     const uint8_t payload[] = {0x01, 0x02, 0x03};
 
-    (void)link.send_frame(0x0001, 0x0002,
-                          sizeof payload, payload);
+    (void)link.send_frame(sizeof payload, payload);
 }
 
 void wirelet_receive_byte(uint8_t byte)
@@ -260,31 +250,102 @@ Minimal loopback example:
 from wirelet import Handler
 
 
-def on_frame(frame_id, frame_type, payload):
-    print(
-        f"id=0x{frame_id:04X} "
-        f"type=0x{frame_type:04X} "
-        f"payload={payload.hex()}"
-    )
+def on_frame(payload):
+    print(f"payload={payload.hex()}")
 
 
 sent = []
 link = Handler(on_frame, None, sent.append)
 
-link.send_frame(0x0001, 0x0002, b"hello")
+link.send_frame(b"hello")
 link.poll_bytes(b"".join(sent))
 ```
 
+### Streaming transmission
+
+All three implementations can transmit a frame in pieces instead of building
+the entire payload in memory:
+
+1. `start_frame(payload_len)` sends the preamble and the payload length and
+   opens a frame. It returns `false` if no TX path is available or another
+   frame is still open.
+2. `add_data(...)` sends payload bytes and may be called multiple times. Before
+   sending anything it verifies that the new bytes do not exceed the announced
+   payload length. On overflow it returns `false`, sends nothing, and leaves the
+   frame open.
+3. `end_frame()` verifies that exactly `payload_len` bytes were supplied, then
+   finalizes and sends the CRC and end byte. If the supplied length does not
+   match, it returns `false`, sends no CRC or end bytes, and leaves the frame
+   open.
+
+Calling `add_data()` or `end_frame()` without an open frame returns `false`.
+`reset()` cancels an open TX frame and discards buffered output. Only one TX
+frame can be open per handler at a time. `send_frame()` remains a one-shot
+wrapper around these functions.
+
+A failed call never emits its own bytes, but bytes accepted by earlier
+successful `start_frame()` or `add_data()` calls may already have been sent.
+
+C signatures:
+
+```c
+bool wirelet_start_frame(struct wirelet_context *context,
+                         uint16_t payload_len);
+bool wirelet_add_data(struct wirelet_context *context,
+                      const uint8_t *data,
+                      uint32_t data_len);
+bool wirelet_end_frame(struct wirelet_context *context);
+```
+
+C example:
+
+```c
+const uint8_t part1[] = {0x01, 0x02};
+const uint8_t part2[] = {0x03, 0x04, 0x05};
+
+if (wirelet_start_frame(&link, (uint16_t)(sizeof part1 + sizeof part2)) &&
+    wirelet_add_data(&link, part1, (uint32_t)sizeof part1) &&
+    wirelet_add_data(&link, part2, (uint32_t)sizeof part2)) {
+    (void)wirelet_end_frame(&link);
+}
+```
+
+C++:
+
+```cpp
+link.start_frame(5);
+link.add_data(part1, static_cast<uint32_t>(sizeof part1));
+link.add_data(part2, static_cast<uint32_t>(sizeof part2));
+link.end_frame();
+```
+
+Python:
+
+```python
+link.start_frame(5)
+link.add_data(b"\x01\x02")
+link.add_data(b"\x03\x04\x05")
+link.end_frame()
+```
+
+With `send_bytes` configured, C and C++ may flush chunks during
+`start_frame()`, `add_data()`, or `end_frame()`. Python buffers the whole frame
+and calls `send_bytes` once during a successful `end_frame()`; with `send_byte`,
+bytes are emitted as the streaming calls are made.
+
 ## API summary
 
-| Operation      | C                          | C++                     | Python                  |
-|----------------|----------------------------|-------------------------|-------------------------|
-| Initialize     | `wirelet_context_init()`   | `wirelet::Handler()`    | `Handler()`             |
-| Send a frame   | `wirelet_send_frame()`     | `link.send_frame()`     | `link.send_frame()`     |
-| Receive byte   | `wirelet_poll_byte()`      | `link.poll_byte()`      | `link.poll_byte()`      |
-| Receive bytes  | `wirelet_poll_bytes()`     | `link.poll_bytes()`     | `link.poll_bytes()`     |
-| Reset state    | `wirelet_context_reset()`  | `link.reset()`          | `link.reset()`          |
-| Validate setup | return value of init       | `link.is_valid()`       | constructor `ValueError` |
+| Operation            | C                          | C++                     | Python                  |
+|----------------------|----------------------------|-------------------------|-------------------------|
+| Initialize           | `wirelet_context_init()`   | `wirelet::Handler()`    | `Handler()`             |
+| Send frame (one-shot)| `wirelet_send_frame()`     | `link.send_frame()`     | `link.send_frame()`     |
+| Start frame          | `wirelet_start_frame()`    | `link.start_frame()`    | `link.start_frame()`    |
+| Add payload data     | `wirelet_add_data()`       | `link.add_data()`       | `link.add_data()`       |
+| Finish frame         | `wirelet_end_frame()`      | `link.end_frame()`      | `link.end_frame()`      |
+| Receive byte         | `wirelet_poll_byte()`      | `link.poll_byte()`      | `link.poll_byte()`      |
+| Receive bytes        | `wirelet_poll_bytes()`     | `link.poll_bytes()`     | `link.poll_bytes()`     |
+| Reset state          | `wirelet_context_reset()`  | `link.reset()`          | `link.reset()`          |
+| Validate setup       | return value of init       | `link.is_valid()`       | constructor `ValueError` |
 
 ## Configuration
 
@@ -344,9 +405,9 @@ CC=clang CXX=clang++ python3 tests/run_tests.py
 |------|---------|
 | `tests/reference.py` | Independent Python reference codec, deterministic frame vectors, and resynchronization scenarios. |
 | `tests/vector_io.h` | Shared binary vector-file reader used by the C and C++ tests. |
-| `tests/test_c.c` | C tests for encoding, decoding, configuration validation, CRC, buffer limits, and maximum payloads. |
+| `tests/test_c.c` | C tests for encoding, streaming TX, decoding, configuration validation, CRC, buffer limits, and maximum payloads. |
 | `tests/test_cpp.cpp` | C++ tests for the same areas, including release-mode configuration checks. |
-| `tests/test_python.py` | Python `unittest` suite for encoding, loopback, resynchronization, limits, reset, and configuration. |
+| `tests/test_python.py` | Python `unittest` suite for encoding, streaming TX, loopback, resynchronization, limits, reset, and configuration. |
 | `tests/run_tests.py` | Builds the C/C++ tests with warnings as errors, runs the Python tests, and compares all three implementations. |
 | `tests/build/` | Generated vectors and test binaries; ignored by Git. |
 
@@ -354,7 +415,12 @@ The suite covers:
 
 - Encoding against an independent reference codec, including byte-stuffing
   boundaries and `0xAA` values in frame fields and payloads.
+- One-shot `send_frame` and chunked `start_frame`/`add_data`/`end_frame`
+  transmission against the reference vectors.
 - Byte-oriented and buffered TX paths across multiple TX buffer sizes.
+- Streaming error handling: repeated `start_frame`, payload overflow,
+  incomplete `end_frame`, calls without an open frame, and `reset` during an
+  active frame.
 - Clean streams decoded with RX limits of 64, 256, 4096, and 65535 bytes.
 - Resynchronization after bad CRC, truncated frames, missing end markers,
   oversized declared lengths, preamble noise, and back-to-back frames.
@@ -371,7 +437,7 @@ The suite covers:
   control.
 - There is no authentication or encryption. CRC-32 detects accidental
   corruption, not malicious modification.
-- The protocol is point-to-point. Frame IDs and types are application-defined.
+- The protocol is point-to-point. Frame meaning is application-defined.
 - There is no fragmentation; the maximum payload is 65535 bytes.
 - The C and C++ implementations do not allocate memory. The caller must keep
   the RX/TX buffers alive for the lifetime of the handler.

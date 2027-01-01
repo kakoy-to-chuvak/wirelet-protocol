@@ -5,8 +5,6 @@
  *   u32 magic ("WLTV")
  *   u32 count
  *   repeated count times:
- *     u16 frame_id
- *     u16 frame_type
  *     u16 payload_len
  *     u32 encoded_len
  *     u8  payload[payload_len]
@@ -24,8 +22,6 @@
 #define WIRELET_TEST_VECTOR_MAGIC 0x56544C57u
 
 struct test_vector {
-        uint16_t frame_id;
-        uint16_t frame_type;
         uint16_t payload_len;
         uint32_t encoded_len;
         const uint8_t *payload;
@@ -116,16 +112,14 @@ static int test_vectors_load(const char *path, struct test_vectors *out)
                 uint16_t payload_len;
                 uint32_t encoded_len;
 
-                if ((size_t)(end - p) < 10) {
+                if ((size_t)(end - p) < 6) {
                         fprintf(stderr, "%s is truncated at vector %u\n", path, i);
                         test_vectors_free(out);
                         return 0;
                 }
-                v->frame_id = wt_rd16(p);
-                v->frame_type = wt_rd16(p + 2);
-                payload_len = wt_rd16(p + 4);
-                encoded_len = wt_rd32(p + 6);
-                p += 10;
+                payload_len = wt_rd16(p);
+                encoded_len = wt_rd32(p + 2);
+                p += 6;
                 if ((size_t)(end - p) < (size_t)payload_len + (size_t)encoded_len) {
                         fprintf(stderr, "%s is truncated at vector %u data\n", path, i);
                         test_vectors_free(out);

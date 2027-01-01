@@ -77,8 +77,6 @@ wirelet::Handler::Handler(wirelet::handle_frame frame_handler,
 void wirelet::Handler::reset()
 {
         rx_frame_state = STATE_HEADER;
-        rx_frame_id    = 0;
-        rx_frame_type  = 0;
         rx_frame_len   = 0;
         rx_frame_crc   = 0;
         rx_crc         = 0;
@@ -86,80 +84,49 @@ void wirelet::Handler::reset()
         rx_header_bytes_seen = 0;
 
         tx_buf_offset = 0;
+        crc = 0;
+        header_count = 0;
+        tx_frame_len = 0;
+        tx_data_len = 0;
+        tx_frame_active = false;
+        tx_use_buffer = false;
 }
 
-void wirelet::Handler::_send_stuffed(uint32_t *crc, uint8_t *header_count, uint8_t byte)
+void wirelet::Handler::_send_stuffed(bool use_crc, uint8_t byte)
 {
-        if (crc != nullptr)
-                wirelet_crc32_step(crc, byte);
+        if (use_crc)
+                wirelet_crc32_step(&crc, byte);
 
         send_byte_(byte);
 
         // send stuff byte only if seen 2 header bytes
         if (byte == HEADER_BYTE) {
-                (*header_count)++;
-                if (*header_count == 2) {
+                header_count++;
+                if (header_count == 2) {
                         send_byte_(STUFF_BYTE);
-                        *header_count = 0;
+                        header_count = 0;
                 }
         } else {
-                *header_count = 0;
+                header_count = 0;
         }
 }
 
-void wirelet::Handler::_send_frame_byte(uint16_t frame_id,
-                            uint16_t frame_type,
-                            uint16_t frame_len,
-                            const uint8_t *frame)
+void wirelet::Handler::_tx_buf_add_byte_stuffed(bool use_crc, uint8_t byte)
 {
-        uint8_t header_count = 0;
-        uint32_t crc = 0;
-
-        wirelet_crc32_init(&crc);
-
-        send_byte_(HEADER_BYTE);
-        send_byte_(HEADER_BYTE);
-        send_byte_(HEADER_BYTE);
-
-        _send_stuffed(&crc, &header_count, frame_id >> 8);
-        _send_stuffed(&crc, &header_count, frame_id & 0xff);
-
-        _send_stuffed(&crc, &header_count, frame_type >> 8);
-        _send_stuffed(&crc, &header_count, frame_type & 0xff);
-
-        _send_stuffed(&crc, &header_count, frame_len >> 8);
-        _send_stuffed(&crc, &header_count, frame_len & 0xff);
-
-        for (uint16_t i = 0; i < frame_len; i++) {
-                _send_stuffed(&crc, &header_count, frame[i]);
-        }
-
-        wirelet_crc32_finalize(&crc);
-        _send_stuffed(nullptr, &header_count, (crc >> 24) & 0xff);
-        _send_stuffed(nullptr, &header_count, (crc >> 16) & 0xff);
-        _send_stuffed(nullptr, &header_count, (crc >> 8) & 0xff);
-        _send_stuffed(nullptr, &header_count, (crc >> 0) & 0xff);
-
-        send_byte_(END_BYTE);
-}
-
-
-void wirelet::Handler::_tx_buf_add_byte_stuffed(uint32_t *crc, uint8_t *header_count, uint8_t byte)
-{
-        if (crc != nullptr)
-                wirelet_crc32_step(crc, byte);
+        if (use_crc)
+                wirelet_crc32_step(&crc, byte);
 
         _tx_buf_add_byte(byte);
 
         // add stuff byte only if seen 2 header bytes
         if (byte == HEADER_BYTE) {
-                (*header_count)++;
-                if (*header_count == 2) {
+                header_count++;
+                if (header_count == 2) {
                         _tx_buf_add_byte(STUFF_BYTE);
-                        *header_count = 0;
+                        header_count = 0;
                 }
         } else {
-                *header_count = 0;
+                header_count = 0;
         }
 }
 
@@ -175,78 +142,114 @@ void wirelet::Handler::_tx_buf_add_byte(uint8_t byte)
         }
 }
 
-void wirelet::Handler::_send_frame_bytes(uint16_t frame_id,
-                                   uint16_t frame_type,
-                                   uint16_t frame_len,
-                                   const uint8_t *frame)
+void wirelet::Handler::_tx_add_byte(uint8_t byte)
 {
-        uint8_t header_count = 0;
-        uint32_t crc = 0;
+        if (tx_use_buffer)
+                _tx_buf_add_byte(byte);
+        else
+                send_byte_(byte);
+}
 
+void wirelet::Handler::_tx_add_stuffed(bool use_crc, uint8_t byte)
+{
+        if (tx_use_buffer)
+                _tx_buf_add_byte_stuffed(use_crc, byte);
+        else
+                _send_stuffed(use_crc, byte);
+}
+
+bool wirelet::Handler::start_frame(uint16_t payload_len)
+{
+        if (!is_tx_valid() || tx_frame_active)
+                return false;
+
+        bool use_buffer = send_bytes_ != nullptr &&
+                          tx_buf != nullptr && tx_buf_len != 0;
+
+        // if buffer to small try sending by byte (should be faster)
+        if (use_buffer && tx_buf_len <= 2 && send_byte_ != nullptr)
+                use_buffer = false;
+
+        if (!use_buffer && send_byte_ == nullptr)
+                return false;
+
+        tx_use_buffer = use_buffer;
+        tx_frame_len = payload_len;
+        tx_data_len = 0;
+        tx_buf_offset = 0;
+        header_count = 0;
         wirelet_crc32_init(&crc);
+        tx_frame_active = true;
 
-        _tx_buf_add_byte(HEADER_BYTE);
-        _tx_buf_add_byte(HEADER_BYTE);
-        _tx_buf_add_byte(HEADER_BYTE);
+        _tx_add_byte(HEADER_BYTE);
+        _tx_add_byte(HEADER_BYTE);
+        _tx_add_byte(HEADER_BYTE);
 
-        _tx_buf_add_byte_stuffed(&crc, &header_count, frame_id >> 8);
-        _tx_buf_add_byte_stuffed(&crc, &header_count, frame_id & 0xff);
+        _tx_add_stuffed(true, static_cast<uint8_t>(payload_len >> 8));
+        _tx_add_stuffed(true, static_cast<uint8_t>(payload_len & 0xff));
+        return true;
+}
 
-        _tx_buf_add_byte_stuffed(&crc, &header_count, frame_type >> 8);
-        _tx_buf_add_byte_stuffed(&crc, &header_count, frame_type & 0xff);
+bool wirelet::Handler::add_data(const uint8_t *data, uint32_t data_len)
+{
+        if (!tx_frame_active)
+                return false;
 
-        _tx_buf_add_byte_stuffed(&crc, &header_count, frame_len >> 8);
-        _tx_buf_add_byte_stuffed(&crc, &header_count, frame_len & 0xff);
+        if (data == nullptr && data_len != 0)
+                return false;
 
-        for (uint16_t i = 0; i < frame_len; i++) {
-                _tx_buf_add_byte_stuffed(&crc, &header_count, frame[i]);
-        }
+        if (data_len > static_cast<uint32_t>(tx_frame_len) - tx_data_len)
+                return false;
+
+        for (uint32_t i = 0; i < data_len; i++)
+                _tx_add_stuffed(true, data[i]);
+
+        tx_data_len += data_len;
+        return true;
+}
+
+bool wirelet::Handler::end_frame()
+{
+        if (!tx_frame_active)
+                return false;
+
+        if (tx_data_len != tx_frame_len)
+                return false;
 
         wirelet_crc32_finalize(&crc);
-        _tx_buf_add_byte_stuffed(nullptr, &header_count, (crc >> 24) & 0xff);
-        _tx_buf_add_byte_stuffed(nullptr, &header_count, (crc >> 16) & 0xff);
-        _tx_buf_add_byte_stuffed(nullptr, &header_count, (crc >> 8) & 0xff);
-        _tx_buf_add_byte_stuffed(nullptr, &header_count, (crc >> 0) & 0xff);
+        _tx_add_stuffed(false, static_cast<uint8_t>((crc >> 24) & 0xff));
+        _tx_add_stuffed(false, static_cast<uint8_t>((crc >> 16) & 0xff));
+        _tx_add_stuffed(false, static_cast<uint8_t>((crc >> 8) & 0xff));
+        _tx_add_stuffed(false, static_cast<uint8_t>((crc >> 0) & 0xff));
 
-        _tx_buf_add_byte(END_BYTE);
+        _tx_add_byte(END_BYTE);
 
-        // send tx buf
-        if (tx_buf_offset != 0) {
+        if (tx_use_buffer && tx_buf_offset != 0) {
                 send_bytes_(tx_buf, tx_buf_offset);
                 tx_buf_offset = 0;
         }
+
+        tx_frame_active = false;
+        return true;
 }
 
-
-bool wirelet::Handler::send_frame(uint16_t frame_id,
-                            uint16_t frame_type,
-                            uint16_t frame_len,
-                            const uint8_t *frame)
+bool wirelet::Handler::send_frame(uint16_t payload_len,
+                            const uint8_t *payload)
 {
         if (!is_tx_valid())
                 return false;
 
         // buf/len mismatch
-        if (frame == nullptr && frame_len != 0)
+        if (payload == nullptr && payload_len != 0)
                 return false;
 
-        if (send_bytes_ != nullptr && tx_buf != nullptr && tx_buf_len != 0) {
-                // if buffer to small try sending by byte (should be faster)
-                if (tx_buf_len <= 2 && send_byte_ != nullptr) {
-                        _send_frame_byte(frame_id, frame_type, frame_len, frame);
-                        return true;
-                }
+        if (!start_frame(payload_len))
+                return false;
 
-                _send_frame_bytes(frame_id, frame_type, frame_len, frame);
-                return true;
-        }
+        if (!add_data(payload, payload_len))
+                return false;
 
-        if (send_byte_ != nullptr) {
-                _send_frame_byte(frame_id, frame_type, frame_len, frame);
-                return true;
-        }
-
-        return false;
+        return end_frame();
 }
 
 void wirelet::Handler::poll_byte(uint8_t byte)
@@ -260,7 +263,7 @@ void wirelet::Handler::_poll_byte_unchecked(uint8_t byte)
         if (rx_header_bytes_seen == 2) {
                 rx_header_bytes_seen = 0;
                 if (byte == HEADER_BYTE) {
-                        rx_frame_state = STATE_ID0;
+                        rx_frame_state = STATE_LEN0;
                         return;
                 }
                 // skip stuff byte if seen 2 header bytes
@@ -282,32 +285,10 @@ void wirelet::Handler::_poll_byte_unchecked(uint8_t byte)
         case STATE_HEADER:
                 break;
 
-        case STATE_ID0:
-                rx_frame_id = (uint16_t)byte << 8;
-                rx_frame_state = STATE_ID1;
-                wirelet_crc32_init(&rx_crc);
-                wirelet_crc32_step(&rx_crc, byte);
-                break;
-        case STATE_ID1:
-                rx_frame_id |= (uint16_t)byte;
-                rx_frame_state = STATE_TYPE0;
-                wirelet_crc32_step(&rx_crc, byte);
-                break;
-
-        case STATE_TYPE0:
-                rx_frame_type = (uint16_t)byte << 8;
-                rx_frame_state = STATE_TYPE1;
-                wirelet_crc32_step(&rx_crc, byte);
-                break;
-        case STATE_TYPE1:
-                rx_frame_type |= (uint16_t)byte;
-                rx_frame_state = STATE_LEN0;
-                wirelet_crc32_step(&rx_crc, byte);
-                break;
-
         case STATE_LEN0:
                 rx_frame_len = (uint16_t)byte << 8;
                 rx_frame_state = STATE_LEN1;
+                wirelet_crc32_init(&rx_crc);
                 wirelet_crc32_step(&rx_crc, byte);
                 break;
         case STATE_LEN1:
@@ -358,8 +339,7 @@ void wirelet::Handler::_poll_byte_unchecked(uint8_t byte)
 
         case STATE_END:
                 if (byte == END_BYTE && frame_handler_ != nullptr)
-                        frame_handler_(rx_frame_id, rx_frame_type,
-                                      rx_frame_len, rx_frame_buf);
+                        frame_handler_(rx_frame_len, rx_frame_buf);
                 rx_frame_state = STATE_HEADER;
         }
 }

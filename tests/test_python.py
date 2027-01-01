@@ -15,151 +15,205 @@ import wirelet  # noqa: E402
 class WireletTests(unittest.TestCase):
     def test_encode_matches_reference(self):
         for vector in reference.vectors():
-            with self.subTest(frame_id=vector.frame_id,
-                              frame_type=vector.frame_type,
-                              payload_len=len(vector.payload)):
+            with self.subTest(payload_len=len(vector.payload)):
                 sent = []
                 handler = wirelet.Handler(None, None, sent.append)
-                self.assertTrue(handler.send_frame(
-                    vector.frame_id, vector.frame_type, vector.payload))
+                self.assertTrue(handler.send_frame(vector.payload))
                 self.assertEqual(sent, [vector.encoded])
 
                 byte_sent = []
                 handler = wirelet.Handler(None, byte_sent.append, None)
-                self.assertTrue(handler.send_frame(
-                    vector.frame_id, vector.frame_type, vector.payload))
+                self.assertTrue(handler.send_frame(vector.payload))
                 self.assertEqual(bytes(byte_sent), vector.encoded)
 
+    def test_streaming_matches_reference(self):
+        for vector in reference.vectors():
+            for buffered in (False, True):
+                with self.subTest(payload_len=len(vector.payload),
+                                  buffered=buffered):
+                    sent = []
+                    handler = wirelet.Handler(
+                        None,
+                        None if buffered else sent.append,
+                        sent.append if buffered else None)
+
+                    self.assertTrue(handler.start_frame(len(vector.payload)))
+                    self.assertFalse(handler.start_frame(len(vector.payload)))
+
+                    if vector.payload:
+                        before = len(sent)
+                        self.assertFalse(handler.end_frame())
+                        self.assertEqual(len(sent), before)
+
+                        before = len(sent)
+                        self.assertFalse(handler.add_data(
+                            vector.payload + b"\x00"))
+                        self.assertEqual(len(sent), before)
+
+                        self.assertTrue(handler.add_data(vector.payload[:1]))
+                        if len(vector.payload) > 1:
+                            before = len(sent)
+                            self.assertFalse(handler.end_frame())
+                            self.assertEqual(len(sent), before)
+
+                        rest = vector.payload[1:]
+                        for offset in range(0, len(rest), 5):
+                            self.assertTrue(handler.add_data(
+                                rest[offset:offset + 5]))
+                        self.assertTrue(handler.end_frame())
+                    else:
+                        before = len(sent)
+                        self.assertTrue(handler.add_data(b""))
+                        self.assertFalse(handler.add_data(b"x"))
+                        self.assertEqual(len(sent), before)
+                        self.assertTrue(handler.end_frame())
+
+                    before = len(sent)
+                    self.assertFalse(handler.end_frame())
+                    self.assertFalse(handler.add_data(b""))
+                    self.assertEqual(len(sent), before)
+
+                    if buffered:
+                        self.assertEqual(sent, [vector.encoded])
+                    else:
+                        self.assertEqual(bytes(sent), vector.encoded)
+
+    def test_streaming_reset_and_validation(self):
+        for buffered in (False, True):
+            with self.subTest(buffered=buffered):
+                sent = []
+                handler = wirelet.Handler(
+                    None,
+                    None if buffered else sent.append,
+                    sent.append if buffered else None)
+
+                self.assertFalse(handler.add_data(b"x"))
+                self.assertFalse(handler.end_frame())
+                self.assertFalse(handler.start_frame(-1))
+                self.assertFalse(handler.start_frame(0x10000))
+
+                self.assertTrue(handler.start_frame(4))
+                self.assertTrue(handler.add_data(b"ab"))
+                handler.reset()
+                self.assertFalse(handler.end_frame())
+                self.assertFalse(handler.add_data(b"cd"))
+                sent.clear()
+
+                self.assertTrue(handler.start_frame(2))
+                self.assertTrue(handler.add_data(b"hi"))
+                self.assertTrue(handler.end_frame())
+                encoded = reference.encode(b"hi")
+                if buffered:
+                    self.assertEqual(sent, [encoded])
+                else:
+                    self.assertEqual(bytes(sent), encoded)
+
+        received = []
+        rx_only = wirelet.Handler(received.append, None, None)
+        self.assertFalse(rx_only.start_frame(0))
+        self.assertFalse(rx_only.add_data(b""))
+        self.assertFalse(rx_only.end_frame())
+
     def test_loopback(self):
-        vector = reference.TestVector(
-            0x1234, 0x5678, b"\xaa\x55\xaa\xaa",
-            reference.encode(0x1234, 0x5678, b"\xaa\x55\xaa\xaa"))
+        payload = b"\xaa\x55\xaa\xaa"
         sent = []
         received = []
-        handler = wirelet.Handler(
-            lambda frame_id, frame_type, payload:
-                received.append((frame_id, frame_type, payload)),
-            None, sent.append)
+        handler = wirelet.Handler(received.append, None, sent.append)
 
-        self.assertTrue(handler.send_frame(
-            vector.frame_id, vector.frame_type, vector.payload))
+        self.assertTrue(handler.send_frame(payload))
         self.assertTrue(handler.poll_bytes(sent[0]))
-        self.assertEqual(received, [(vector.frame_id, vector.frame_type,
-                                     vector.payload)])
+        self.assertEqual(received, [payload])
 
     def test_clean_stream(self):
         vectors = reference.vectors()
         received = []
-        handler = wirelet.Handler(
-            lambda frame_id, frame_type, payload:
-                received.append((frame_id, frame_type, payload)),
-            None, None)
+        handler = wirelet.Handler(received.append, None, None)
 
         self.assertTrue(handler.poll_bytes(reference.clean_stream(vectors)))
-        self.assertEqual(received, [(v.frame_id, v.frame_type, v.payload)
-                                    for v in vectors])
+        self.assertEqual(received, [v.payload for v in vectors])
 
     def test_poll_byte(self):
         vector = reference.vectors()[1]
         received = []
-        handler = wirelet.Handler(
-            lambda frame_id, frame_type, payload:
-                received.append((frame_id, frame_type, payload)),
-            None, None)
+        handler = wirelet.Handler(received.append, None, None)
 
         for byte in vector.encoded:
             self.assertTrue(handler.poll_byte(byte))
-        self.assertEqual(received, [(vector.frame_id, vector.frame_type,
-                                     vector.payload)])
+        self.assertEqual(received, [vector.payload])
 
     def test_resync(self):
         for name, (stream, expected) in reference.resync_cases().items():
             with self.subTest(name=name):
                 received = []
                 handler = wirelet.Handler(
-                    lambda frame_id, frame_type, payload:
-                        received.append((frame_id, frame_type, payload)),
-                    None, None, max_frame_len=4096)
+                    received.append, None, None, max_frame_len=4096)
                 self.assertTrue(handler.poll_bytes(stream))
                 self.assertTrue(received, "no frame recovered")
                 self.assertEqual(received[-1], expected)
 
     def test_max_frame_len(self):
         payload = b"x" * 65
-        encoded = reference.encode(1, 2, payload)
+        encoded = reference.encode(payload)
 
         received = []
         handler = wirelet.Handler(
-            lambda frame_id, frame_type, data:
-                received.append((frame_id, frame_type, data)),
-            None, None, max_frame_len=64)
+            received.append, None, None, max_frame_len=64)
         handler.poll_bytes(encoded)
         self.assertEqual(received, [])
 
         handler = wirelet.Handler(
-            lambda frame_id, frame_type, data:
-                received.append((frame_id, frame_type, data)),
-            None, None, max_frame_len=65)
+            received.append, None, None, max_frame_len=65)
         handler.poll_bytes(encoded)
-        self.assertEqual(received, [(1, 2, payload)])
+        self.assertEqual(received, [payload])
 
-        empty = reference.encode(3, 4, b"")
+        empty = reference.encode(b"")
         handler = wirelet.Handler(
-            lambda frame_id, frame_type, data:
-                received.append((frame_id, frame_type, data)),
-            None, None, max_frame_len=0)
+            received.append, None, None, max_frame_len=0)
         handler.poll_bytes(empty)
-        self.assertEqual(received[-1], (3, 4, b""))
+        self.assertEqual(received[-1], b"")
 
     def test_configuration(self):
         with self.assertRaises(ValueError):
             wirelet.Handler(None, None, None)
 
         received = []
-        rx_only = wirelet.Handler(
-            lambda frame_id, frame_type, payload:
-                received.append((frame_id, frame_type, payload)),
-            None, None)
-        self.assertFalse(rx_only.send_frame(1, 2, b""))
+        rx_only = wirelet.Handler(received.append, None, None)
+        self.assertFalse(rx_only.send_frame(b""))
+        self.assertFalse(rx_only.start_frame(0))
+        self.assertFalse(rx_only.add_data(b""))
+        self.assertFalse(rx_only.end_frame())
         self.assertTrue(rx_only.poll_bytes(b""))
 
         sent = []
         tx_only = wirelet.Handler(None, None, sent.append)
-        self.assertTrue(tx_only.send_frame(1, 2, b""))
+        self.assertTrue(tx_only.send_frame(b""))
         self.assertEqual(len(sent), 1)
         self.assertFalse(tx_only.poll_bytes(b""))
 
         huge = wirelet.Handler(None, None, sent.append)
         before = len(sent)
-        self.assertFalse(huge.send_frame(1, 2, b"\x00" * 65536))
+        self.assertFalse(huge.send_frame(b"\x00" * 65536))
         self.assertEqual(len(sent), before)
 
     def test_reset(self):
         vector = reference.vectors()[2]
         received = []
-        handler = wirelet.Handler(
-            lambda frame_id, frame_type, payload:
-                received.append((frame_id, frame_type, payload)),
-            None, None)
+        handler = wirelet.Handler(received.append, None, None)
 
         handler.poll_bytes(vector.encoded[:5])
         handler.reset()
         handler.poll_bytes(vector.encoded)
-        self.assertEqual(received, [(vector.frame_id, vector.frame_type,
-                                     vector.payload)])
+        self.assertEqual(received, [vector.payload])
 
     def test_max_payload(self):
         payload = b"\xaa" * 0xFFFF
         sent = []
         received = []
-        handler = wirelet.Handler(
-            lambda frame_id, frame_type, data:
-                received.append((frame_id, frame_type, data)),
-            None, sent.append)
+        handler = wirelet.Handler(received.append, None, sent.append)
 
-        self.assertTrue(handler.send_frame(0xFFFF, 0xAAAA, payload))
+        self.assertTrue(handler.send_frame(payload))
         self.assertTrue(handler.poll_bytes(sent[0]))
-        self.assertEqual(received, [(0xFFFF, 0xAAAA, payload)])
+        self.assertEqual(received, [payload])
 
 
 if __name__ == "__main__":

@@ -36,18 +36,14 @@ END_BYTE    = 0x55
 
 class State(IntEnum):
     HEADER  = 0
-    ID0     = 1
-    ID1     = 2
-    TYPE0   = 3
-    TYPE1   = 4
-    LEN0    = 5
-    LEN1    = 6
-    PAYLOAD = 7
-    CRC0    = 8
-    CRC1    = 9
-    CRC2    = 10
-    CRC3    = 11
-    END     = 12
+    LEN0    = 1
+    LEN1    = 2
+    PAYLOAD = 3
+    CRC0    = 4
+    CRC1    = 5
+    CRC2    = 6
+    CRC3    = 7
+    END     = 8
 
 class Handler:
     def __init__(self, frame_handler, send_byte, send_bytes, max_frame_len = 0xFFFF):
@@ -62,56 +58,161 @@ class Handler:
 
         self.rx_frame_state: State = State.HEADER
         self.rx_frame_buf: bytearray = bytearray()
-        self.rx_frame_id: int = 0
-        self.rx_frame_type: int = 0
         self.rx_frame_len: int = 0
         self.rx_frame_crc: int = 0
         self.rx_header_bytes_seen: int = 0
 
         self.tx_buf: bytearray = bytearray()
-        self.tx_header_bytes_seen: int = 0
+        self.crc: int = 0
+        self.header_count: int = 0
+        self.tx_frame_len: int = 0
+        self.tx_data_len: int = 0
+        self.tx_frame_active: bool = False
+        self.tx_use_buffer: bool = False
 
     def reset(self):
         self.rx_frame_state = State.HEADER
         self.rx_frame_buf = bytearray()
-        self.rx_frame_id = 0
-        self.rx_frame_type = 0
         self.rx_frame_len = 0
         self.rx_frame_crc = 0
         self.rx_header_bytes_seen = 0
 
         self.tx_buf = bytearray()
-        self.tx_header_bytes_seen = 0
+        self.crc = 0
+        self.header_count = 0
+        self.tx_frame_len = 0
+        self.tx_data_len = 0
+        self.tx_frame_active = False
+        self.tx_use_buffer = False
 
-    def send_frame(self, frame_id: int, frame_type: int, frame: bytes) -> bool:
+    def start_frame(self, payload_len: int) -> bool:
         if self.send_bytes is None and self.send_byte is None:
             return False
 
-        if len(frame) > 65535:
+        if self.tx_frame_active:
             return False
 
-        raw = (frame_id.to_bytes(2, 'big')
-           + frame_type.to_bytes(2, 'big')
-           + len(frame).to_bytes(2, 'big')
-           + bytes(frame))
-        crc = crc32(raw) & 0xFFFFFFFF
+        if not isinstance(payload_len, int) or not 0 <= payload_len <= 0xFFFF:
+            return False
 
+        self.tx_use_buffer = self.send_bytes is not None
+        self.tx_frame_len = payload_len
+        self.tx_data_len = 0
         self.tx_buf = bytearray()
-        self.tx_header_bytes_seen = 0
-        self._tx_buf_add_bytes_stuffed(raw)
-        self._tx_buf_add_bytes_stuffed(crc.to_bytes(4, 'big'))
+        self.crc = 0
+        self.header_count = 0
+        self.tx_frame_active = True
 
-        out = bytearray([HEADER_BYTE, HEADER_BYTE, HEADER_BYTE])
-        out += self.tx_buf
-        out.append(END_BYTE)
+        self._tx_add_byte(HEADER_BYTE)
+        self._tx_add_byte(HEADER_BYTE)
+        self._tx_add_byte(HEADER_BYTE)
 
-        if self.send_bytes is not None:
-            self.send_bytes(bytes(out))
-            return True
-        elif self.send_byte is not None:
-            for byte in out:
-                self.send_byte(byte)
-            return True
+        self._tx_add_stuffed(True, (payload_len >> 8) & 0xFF)
+        self._tx_add_stuffed(True, payload_len & 0xFF)
+        return True
+
+    def add_data(self, data: bytes) -> bool:
+        if not self.tx_frame_active or data is None:
+            return False
+
+        try:
+            chunk = bytes(data)
+        except (TypeError, ValueError):
+            return False
+
+        if len(chunk) > self.tx_frame_len - self.tx_data_len:
+            return False
+
+        for byte in chunk:
+            self._tx_add_stuffed(True, byte)
+
+        self.tx_data_len += len(chunk)
+        return True
+
+    def end_frame(self) -> bool:
+        if not self.tx_frame_active:
+            return False
+
+        if self.tx_data_len != self.tx_frame_len:
+            return False
+
+        crc = self.crc & 0xFFFFFFFF
+        self._tx_add_stuffed(False, (crc >> 24) & 0xFF)
+        self._tx_add_stuffed(False, (crc >> 16) & 0xFF)
+        self._tx_add_stuffed(False, (crc >> 8) & 0xFF)
+        self._tx_add_stuffed(False, (crc >> 0) & 0xFF)
+
+        self._tx_add_byte(END_BYTE)
+
+        if self.tx_use_buffer:
+            self.send_bytes(bytes(self.tx_buf))
+            self.tx_buf = bytearray()
+
+        self.tx_frame_active = False
+        return True
+
+    def send_frame(self, payload: bytes) -> bool:
+        if self.send_bytes is None and self.send_byte is None:
+            return False
+
+        if payload is None:
+            return False
+
+        try:
+            chunk = bytes(payload)
+        except (TypeError, ValueError):
+            return False
+
+        if len(chunk) > 0xFFFF:
+            return False
+
+        if not self.start_frame(len(chunk)):
+            return False
+
+        if not self.add_data(chunk):
+            return False
+
+        return self.end_frame()
+
+    def _tx_add_byte(self, byte: int):
+        if self.tx_use_buffer:
+            self.tx_buf.append(byte)
+        else:
+            self.send_byte(byte)
+
+    def _tx_add_stuffed(self, use_crc: bool, byte: int):
+        if self.tx_use_buffer:
+            self._tx_buf_add_byte_stuffed(use_crc, byte)
+        else:
+            self._send_stuffed(use_crc, byte)
+
+    def _send_stuffed(self, use_crc: bool, byte: int):
+        if use_crc:
+            self.crc = crc32(bytes((byte,)), self.crc) & 0xFFFFFFFF
+
+        self.send_byte(byte)
+
+        if byte == HEADER_BYTE:
+            self.header_count += 1
+            if self.header_count == 2:
+                self.send_byte(STUFF_BYTE)
+                self.header_count = 0
+        else:
+            self.header_count = 0
+
+    def _tx_buf_add_byte_stuffed(self, use_crc: bool, byte: int):
+        if use_crc:
+            self.crc = crc32(bytes((byte,)), self.crc) & 0xFFFFFFFF
+
+        self.tx_buf.append(byte)
+
+        if byte == HEADER_BYTE:
+            self.header_count += 1
+            if self.header_count == 2:
+                self.tx_buf.append(STUFF_BYTE)
+                self.header_count = 0
+        else:
+            self.header_count = 0
 
     def poll_byte(self, byte) -> bool:
         if self.handle_frame is None or byte is None:
@@ -120,7 +221,7 @@ class Handler:
         if self.rx_header_bytes_seen == 2:
             self.rx_header_bytes_seen = 0
             if byte == HEADER_BYTE:
-                self.rx_frame_state = State.ID0
+                self.rx_frame_state = State.LEN0
                 return True
             elif byte == STUFF_BYTE:
                 return True
@@ -133,23 +234,9 @@ class Handler:
         else:
             self.rx_header_bytes_seen = 0
 
-        if self.rx_frame_state == State.ID0:
-            self.rx_frame_id = byte << 8
-            self.rx_frame_state = State.ID1
-        elif self.rx_frame_state == State.ID1:
-            self.rx_frame_id |= byte
-            self.rx_frame_state = State.TYPE0
-
-        elif self.rx_frame_state == State.TYPE0:
-            self.rx_frame_type = byte << 8
-            self.rx_frame_state = State.TYPE1
-        elif self.rx_frame_state == State.TYPE1:
-            self.rx_frame_type |= byte
-            self.rx_frame_state = State.LEN0
-
-        elif self.rx_frame_state == State.LEN0:
-                self.rx_frame_len = byte << 8
-                self.rx_frame_state = State.LEN1
+        if self.rx_frame_state == State.LEN0:
+            self.rx_frame_len = byte << 8
+            self.rx_frame_state = State.LEN1
         elif self.rx_frame_state == State.LEN1:
             self.rx_frame_len |= byte
             self.rx_frame_buf = bytearray()
@@ -179,8 +266,6 @@ class Handler:
             self.rx_frame_crc |= byte
             self.rx_frame_crc &= 0xFFFFFFFF
             crc = crc32(
-                self.rx_frame_id.to_bytes(2, 'big') +
-                self.rx_frame_type.to_bytes(2, 'big') +
                 self.rx_frame_len.to_bytes(2, 'big') +
                 self.rx_frame_buf
             )
@@ -192,7 +277,7 @@ class Handler:
 
         elif self.rx_frame_state == State.END:
             if byte == END_BYTE and self.handle_frame is not None:
-                self.handle_frame(self.rx_frame_id, self.rx_frame_type, bytes(self.rx_frame_buf))
+                self.handle_frame(bytes(self.rx_frame_buf))
             self.rx_frame_state = State.HEADER
 
         return True
@@ -203,14 +288,3 @@ class Handler:
         for byte in data:
             self.poll_byte(byte)
         return True
-
-    def _tx_buf_add_bytes_stuffed(self, data: bytes):
-        for byte in data:
-            self.tx_buf.append(byte)
-            if byte == HEADER_BYTE:
-                self.tx_header_bytes_seen += 1
-                if self.tx_header_bytes_seen == 2:
-                    self.tx_buf.append(STUFF_BYTE)
-                    self.tx_header_bytes_seen = 0
-            else:
-                self.tx_header_bytes_seen = 0

@@ -36,10 +36,6 @@
 namespace wirelet {
 enum State {
         STATE_HEADER,
-        STATE_ID0,
-        STATE_ID1,
-        STATE_TYPE0,
-        STATE_TYPE1,
         STATE_LEN0,
         STATE_LEN1,
         STATE_PAYLOAD,
@@ -50,7 +46,7 @@ enum State {
         STATE_END,
 };
 
-typedef void (*handle_frame)(uint16_t id, uint16_t type, uint16_t payload_len, uint8_t *payload);
+typedef void (*handle_frame)(uint16_t payload_len, uint8_t *payload);
 typedef void (*send_byte)(uint8_t byte);
 typedef void (*send_bytes)(uint8_t *bytes, uint32_t bytes_len);
 
@@ -62,8 +58,6 @@ private:
         uint8_t *rx_frame_buf  = nullptr;
         uint32_t rx_buf_offset = 0;
         uint32_t rx_buf_len    = 0;
-        uint16_t rx_frame_id   = 0;
-        uint16_t rx_frame_type = 0;
         uint16_t rx_frame_len  = 0;
         uint32_t rx_frame_crc  = 0;
         uint32_t rx_crc        = 0;
@@ -72,6 +66,12 @@ private:
         uint8_t *tx_buf = nullptr;
         uint32_t tx_buf_offset = 0;
         uint32_t tx_buf_len = 0;
+        uint32_t crc = 0;
+        uint8_t header_count = 0;
+        uint16_t tx_frame_len = 0;
+        uint32_t tx_data_len = 0;
+        bool tx_frame_active = false;
+        bool tx_use_buffer = false;
 
         handle_frame frame_handler_ = nullptr;
         send_byte send_byte_        = nullptr;
@@ -80,22 +80,15 @@ private:
         bool tx_valid_ = false;
         bool rx_valid_ = false;
 
-        void _send_stuffed(uint32_t *crc,
-                   uint8_t *header_count, uint8_t byte);
+        void _send_stuffed(bool use_crc, uint8_t byte);
 
-        void _send_frame_byte(uint16_t frame_id,
-                              uint16_t frame_type,
-                              uint16_t frame_len,
-                              const uint8_t *frame);
-
-        void _tx_buf_add_byte_stuffed(uint32_t *crc, uint8_t *header_count, uint8_t byte);
+        void _tx_buf_add_byte_stuffed(bool use_crc, uint8_t byte);
 
         void _tx_buf_add_byte(uint8_t byte);
 
-        void _send_frame_bytes(uint16_t frame_id,
-                               uint16_t frame_type,
-                               uint16_t frame_len,
-                               const uint8_t *frame);
+        void _tx_add_byte(uint8_t byte);
+
+        void _tx_add_stuffed(bool use_crc, uint8_t byte);
 
         void _poll_byte_unchecked(uint8_t byte);
 
@@ -114,10 +107,14 @@ public:
 
         void reset();
 
-        bool send_frame(uint16_t frame_id,
-                        uint16_t frame_type,
-                        uint16_t frame_len,
-                        const uint8_t *frame);
+        bool start_frame(uint16_t payload_len);
+
+        bool add_data(const uint8_t *data, uint32_t data_len);
+
+        bool end_frame();
+
+        bool send_frame(uint16_t payload_len,
+                        const uint8_t *payload);
 
         void poll_byte(uint8_t byte);
 
