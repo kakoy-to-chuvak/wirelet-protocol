@@ -306,6 +306,10 @@ static void test_config(void)
 
         test_crc();
 
+        CHECK(!wirelet_is_rx_valid(NULL));
+        CHECK(!wirelet_is_tx_valid(NULL));
+        CHECK(!wirelet_is_valid(NULL));
+
         CHECK(!wirelet_context_init(NULL, dummy_frame_cb, send_byte_cb, NULL,
                                     rx_buf, sizeof(rx_buf), NULL, 0));
         CHECK(!wirelet_context_init(&context, NULL, NULL, NULL, NULL, 0, NULL, 0));
@@ -313,15 +317,54 @@ static void test_config(void)
                                     NULL, sizeof(rx_buf), NULL, 0));
         CHECK(!wirelet_context_init(&context, NULL, NULL, send_bytes_cb,
                                     NULL, 0, NULL, 0));
-        CHECK(!wirelet_context_init(&context, dummy_frame_cb, NULL, send_bytes_cb,
-                                    rx_buf, sizeof(rx_buf), tx_buf, 0));
         CHECK(!wirelet_context_init(&context, dummy_frame_cb, NULL, NULL,
                                     rx_buf, 0, NULL, 0));
         CHECK(!wirelet_context_init(&context, NULL, NULL, NULL,
                                     rx_buf, 0, NULL, 0));
 
+        /* A valid path keeps the context usable even if another configured
+           path is incomplete or its buffers are invalid. */
+        CHECK(wirelet_context_init(&context, dummy_frame_cb, NULL, send_bytes_cb,
+                                   rx_buf, sizeof(rx_buf), tx_buf, 0));
+        CHECK(wirelet_is_valid(&context));
+        CHECK(wirelet_is_rx_valid(&context));
+        CHECK(!wirelet_is_tx_valid(&context));
+        CHECK(!wirelet_send_frame(&context, 0, NULL));
+        CHECK(!wirelet_start_frame(&context, 0));
+        CHECK(wirelet_poll_bytes(&context, NULL, 0));
+
+        CHECK(wirelet_context_init(&context, dummy_frame_cb, NULL, send_bytes_cb,
+                                   rx_buf, sizeof(rx_buf), NULL, 0));
+        CHECK(wirelet_is_valid(&context));
+        CHECK(wirelet_is_rx_valid(&context));
+        CHECK(!wirelet_is_tx_valid(&context));
+        CHECK(!wirelet_send_frame(&context, 0, NULL));
+        CHECK(!wirelet_start_frame(&context, 0));
+        CHECK(wirelet_poll_bytes(&context, NULL, 0));
+
+        CHECK(wirelet_context_init(&context, dummy_frame_cb, send_byte_cb,
+                                   NULL, NULL, 0, NULL, 0));
+        CHECK(wirelet_is_valid(&context));
+        CHECK(!wirelet_is_rx_valid(&context));
+        CHECK(wirelet_is_tx_valid(&context));
+        CHECK(wirelet_send_frame(&context, 0, NULL));
+        CHECK(!wirelet_poll_bytes(&context, NULL, 0));
+        CHECK(!wirelet_poll_byte(&context, 0));
+
+        CHECK(wirelet_context_init(&context, NULL, send_byte_cb, send_bytes_cb,
+                                   NULL, 0, NULL, 0));
+        CHECK(wirelet_is_valid(&context));
+        CHECK(!wirelet_is_rx_valid(&context));
+        CHECK(wirelet_is_tx_valid(&context));
+        g_capture.len = 0;
+        CHECK(wirelet_send_frame(&context, 0, NULL));
+        CHECK(g_capture.len != 0);
+
         CHECK(wirelet_context_init(&context, dummy_frame_cb, NULL, NULL,
                                    rx_buf, sizeof(rx_buf), NULL, 0));
+        CHECK(wirelet_is_valid(&context));
+        CHECK(wirelet_is_rx_valid(&context));
+        CHECK(!wirelet_is_tx_valid(&context));
         CHECK(!wirelet_send_frame(&context, 0, NULL));
         CHECK(!wirelet_start_frame(&context, 0));
         CHECK(!wirelet_add_data(&context, NULL, 0));
@@ -335,6 +378,9 @@ static void test_config(void)
 
         CHECK(wirelet_context_init(&context, NULL, send_byte_cb, NULL,
                                    NULL, 0, NULL, 0));
+        CHECK(wirelet_is_valid(&context));
+        CHECK(!wirelet_is_rx_valid(&context));
+        CHECK(wirelet_is_tx_valid(&context));
         CHECK(wirelet_send_frame(&context, 0, NULL));
         g_capture.len = 0;
         CHECK(wirelet_start_frame(&context, 1));
@@ -352,7 +398,7 @@ static void test_config(void)
         CHECK(wirelet_add_data(&context, (const uint8_t *)"a", 1));
         CHECK(wirelet_end_frame(&context));
         CHECK(g_capture.len != 0);
-        CHECK(wirelet_poll_bytes(&context, NULL, 0));
+        CHECK(!wirelet_poll_bytes(&context, NULL, 0));
 
         CHECK(wirelet_context_init(&context, NULL, NULL, send_bytes_cb,
                                    NULL, 0, tx_buf, sizeof(tx_buf)));

@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
 BUILD = TESTS / "build"
+CRC_DIR = ROOT / "crc"
 
 sys.path.insert(0, str(ROOT / "py"))
 sys.path.insert(0, str(TESTS))
@@ -33,21 +34,27 @@ def write_vectors(path, vectors):
 def build_tests():
     cc = os.environ.get("CC", "cc")
     cxx = os.environ.get("CXX", "c++")
-    common_c = ["-std=c99", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror"]
-    common_cpp = ["-std=c++17", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror"]
+    crc_bits = os.environ.get("WIRELET_CRC32_TABLE_BITS", "4")
+    crc_define = f"-DWIRELET_CRC32_TABLE_BITS={crc_bits}"
+    common_c = ["-std=c99", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                crc_define]
+    common_cpp = ["-std=c++17", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                  crc_define]
 
     commands = [
-        [cc, *common_c, "-I", str(ROOT / "c"), "-I", str(TESTS),
-         str(TESTS / "test_c.c"), str(ROOT / "c" / "wirelet.c"),
-         str(ROOT / "c" / "crc32.c"), "-o", str(BUILD / "test_c")],
-        [cc, *common_c, "-I", str(ROOT / "cpp"), "-c",
-         str(ROOT / "cpp" / "crc32.c"), "-o", str(BUILD / "crc32.o")],
-        [cxx, *common_cpp, "-DNDEBUG", "-I", str(ROOT / "cpp"), "-I", str(TESTS),
+        [cc, *common_c, "-I", str(ROOT / "c"), "-I", str(CRC_DIR),
+         "-I", str(TESTS), str(TESTS / "test_c.c"),
+         str(ROOT / "c" / "wirelet.c"), str(CRC_DIR / "crc32.c"),
+         "-o", str(BUILD / "test_c")],
+        [cc, *common_c, "-I", str(CRC_DIR), "-c",
+         str(CRC_DIR / "crc32.c"), "-o", str(BUILD / "crc32.o")],
+        [cxx, *common_cpp, "-DNDEBUG", "-I", str(ROOT / "cpp"),
+         "-I", str(CRC_DIR), "-I", str(TESTS),
          str(TESTS / "test_cpp.cpp"), str(ROOT / "cpp" / "wirelet.cpp"),
          str(BUILD / "crc32.o"), "-o", str(BUILD / "test_cpp")],
         # Keep an assert-enabled build honest as well.  The test binary itself
         # is built with NDEBUG so that release-only validation can be tested.
-        [cxx, *common_cpp, "-I", str(ROOT / "cpp"), "-c",
+        [cxx, *common_cpp, "-I", str(ROOT / "cpp"), "-I", str(CRC_DIR), "-c",
          str(ROOT / "cpp" / "wirelet.cpp"), "-o", str(BUILD / "wirelet_debug.o")],
     ]
 

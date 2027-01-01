@@ -73,6 +73,9 @@ struct wirelet_context {
         bool tx_frame_active;
         bool tx_use_buffer;
 
+        bool rx_valid;
+        bool tx_valid;
+
         wirelet_handle_frame handle_frame;
         wirelet_send_byte send_byte;
         wirelet_send_bytes send_bytes;
@@ -90,6 +93,10 @@ bool wirelet_context_init(struct wirelet_context *context,
 
 bool wirelet_context_reset(struct wirelet_context *context);
 
+bool wirelet_is_rx_valid(struct wirelet_context *context);
+bool wirelet_is_tx_valid(struct wirelet_context *context);
+bool wirelet_is_valid(struct wirelet_context *context);
+
 bool wirelet_start_frame(struct wirelet_context *context, uint16_t payload_len);
 
 bool wirelet_add_data(struct wirelet_context *context,
@@ -102,7 +109,14 @@ bool wirelet_send_frame(struct wirelet_context *context,
                     uint16_t payload_len,
                     const uint8_t *payload);
 
-void wirelet_poll_byte(struct wirelet_context *context, uint8_t byte);
+/*
+ * Polling returns false without processing input if context is NULL or has no
+ * valid RX path. wirelet_poll_bytes() also returns false if bytes is NULL and
+ * bytes_len is non-zero. Otherwise the input is processed in order and true is
+ * returned; an empty poll_bytes() call is valid and leaves partial RX state
+ * unchanged.
+ */
+bool wirelet_poll_byte(struct wirelet_context *context, uint8_t byte);
 
 bool wirelet_poll_bytes(struct wirelet_context *context, const uint8_t *bytes, uint32_t bytes_len);
 

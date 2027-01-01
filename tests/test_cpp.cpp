@@ -329,19 +329,80 @@ static void test_config(void)
                 both.reset();
         }
         {
-                /* Invalid configurations are rejected by is_valid() in release
-                   builds.  This test is compiled with NDEBUG. */
+                /* Configurations without any valid path are rejected by
+                   is_valid() in release builds.  This test is compiled with
+                   NDEBUG. */
                 wirelet::Handler no_rx_or_tx(frame_cb, nullptr, nullptr,
                                              nullptr, 0, nullptr, 0);
                 CHECK(!no_rx_or_tx.is_valid());
+                CHECK(!no_rx_or_tx.is_rx_valid());
+                CHECK(!no_rx_or_tx.is_tx_valid());
 
                 wirelet::Handler bad_send(nullptr, nullptr, send_bytes_cb,
                                           nullptr, 0, nullptr, 0);
                 CHECK(!bad_send.is_valid());
+                CHECK(!bad_send.is_rx_valid());
+                CHECK(!bad_send.is_tx_valid());
 
                 wirelet::Handler bad_tx(nullptr, nullptr, send_bytes_cb,
                                         nullptr, 0, tx_buffer, 0);
                 CHECK(!bad_tx.is_valid());
+                CHECK(!bad_tx.is_rx_valid());
+                CHECK(!bad_tx.is_tx_valid());
+        }
+        {
+                /* A valid path keeps the handler usable even if another
+                   configured path is incomplete or its buffers are invalid.
+                   This test is compiled with NDEBUG. */
+                wirelet::Handler rx_with_bad_tx(dummy_frame_cb, nullptr,
+                                                send_bytes_cb,
+                                                rx_buffer, sizeof(rx_buffer),
+                                                tx_buffer, 0);
+                CHECK(rx_with_bad_tx.is_valid());
+                CHECK(rx_with_bad_tx.is_rx_valid());
+                CHECK(!rx_with_bad_tx.is_tx_valid());
+                CHECK(!rx_with_bad_tx.send_frame(0, nullptr));
+                CHECK(!rx_with_bad_tx.start_frame(0));
+                CHECK(rx_with_bad_tx.poll_bytes(nullptr, 0));
+
+                wirelet::Handler rx_with_no_tx_buf(dummy_frame_cb, nullptr,
+                                                   send_bytes_cb,
+                                                   rx_buffer, sizeof(rx_buffer),
+                                                   nullptr, 0);
+                CHECK(rx_with_no_tx_buf.is_valid());
+                CHECK(rx_with_no_tx_buf.is_rx_valid());
+                CHECK(!rx_with_no_tx_buf.is_tx_valid());
+                CHECK(!rx_with_no_tx_buf.send_frame(0, nullptr));
+                CHECK(!rx_with_no_tx_buf.start_frame(0));
+                CHECK(rx_with_no_tx_buf.poll_bytes(nullptr, 0));
+
+                wirelet::Handler bad_rx_with_tx_byte(dummy_frame_cb,
+                                                     send_byte_cb, nullptr,
+                                                     nullptr, 0, nullptr, 0);
+                CHECK(bad_rx_with_tx_byte.is_valid());
+                CHECK(!bad_rx_with_tx_byte.is_rx_valid());
+                CHECK(bad_rx_with_tx_byte.is_tx_valid());
+                CHECK(bad_rx_with_tx_byte.send_frame(0, nullptr));
+                CHECK(!bad_rx_with_tx_byte.poll_bytes(nullptr, 0));
+
+                wirelet::Handler bad_rx_with_tx_buffered(
+                        dummy_frame_cb, nullptr, send_bytes_cb,
+                        nullptr, 0, tx_buffer, sizeof(tx_buffer));
+                CHECK(bad_rx_with_tx_buffered.is_valid());
+                CHECK(!bad_rx_with_tx_buffered.is_rx_valid());
+                CHECK(bad_rx_with_tx_buffered.is_tx_valid());
+                CHECK(bad_rx_with_tx_buffered.send_frame(0, nullptr));
+                CHECK(!bad_rx_with_tx_buffered.poll_bytes(nullptr, 0));
+
+                wirelet::Handler tx_byte_with_bad_send_bytes(
+                        nullptr, send_byte_cb, send_bytes_cb,
+                        nullptr, 0, nullptr, 0);
+                CHECK(tx_byte_with_bad_send_bytes.is_valid());
+                CHECK(!tx_byte_with_bad_send_bytes.is_rx_valid());
+                CHECK(tx_byte_with_bad_send_bytes.is_tx_valid());
+                g_capture.clear();
+                CHECK(tx_byte_with_bad_send_bytes.send_frame(0, nullptr));
+                CHECK(!g_capture.empty());
         }
 }
 

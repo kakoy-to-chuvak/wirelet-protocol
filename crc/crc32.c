@@ -28,15 +28,48 @@
  */
 
 #include "wirelet_crc32.h"
-#include <stdint.h>
+#include "crc32_table.h"
+
 #include <stddef.h>
+#include <stdint.h>
+
+#if WIRELET_CRC32_TABLE_BITS == 8
+
+static inline uint32_t crc32_step_value(uint32_t crc, uint8_t byte)
+{
+        return (crc >> 8) ^ wirelet_crc32_byte_table[(crc ^ byte) & 0xffu];
+}
+
+#elif WIRELET_CRC32_TABLE_BITS == 4
+
+static inline uint32_t crc32_step_value(uint32_t crc, uint8_t byte)
+{
+        crc ^= byte;
+        crc = (crc >> 4) ^ wirelet_crc32_nibble_table[crc & 0x0fu];
+        crc = (crc >> 4) ^ wirelet_crc32_nibble_table[crc & 0x0fu];
+        return crc;
+}
+
+#else
+
+static inline uint32_t crc32_step_value(uint32_t crc, uint8_t byte)
+{
+        crc ^= byte;
+        for (uint8_t j = 0; j < 8; j++) {
+                uint32_t mask = (uint32_t) - (crc & 1u);
+                crc = (crc >> 1) ^ (0xedb88320u & mask);
+        }
+        return crc;
+}
+
+#endif
 
 void wirelet_crc32_init(uint32_t *crc)
 {
         if (crc == NULL)
                 return;
 
-        *crc = 0xffffffffU;
+        *crc = 0xffffffffu;
 }
 
 void wirelet_crc32_step(uint32_t *crc_p, uint8_t byte)
@@ -44,28 +77,17 @@ void wirelet_crc32_step(uint32_t *crc_p, uint8_t byte)
         if (crc_p == NULL)
                 return;
 
-        uint32_t crc = *crc_p;
-        crc ^= byte;
-        for (uint8_t j = 0; j < 8; j++) {
-                uint32_t mask = (uint32_t) - (crc & 1U);
-                crc = (crc >> 1) ^ (0xedb88320U & mask);
-        }
-        *crc_p = crc;
+        *crc_p = crc32_step_value(*crc_p, byte);
 }
 
 void wirelet_crc32_step_bytes(uint32_t *crc_p, const uint8_t *bytes, uint32_t bytes_len)
 {
-        if (crc_p == NULL)
+        if (crc_p == NULL || bytes == NULL)
                 return;
 
         uint32_t crc = *crc_p;
-        for (uint32_t i = 0; i < bytes_len; i++) {
-                crc ^= bytes[i];
-                for (uint8_t j = 0; j < 8; j++) {
-                        uint32_t mask = (uint32_t) - (crc & 1U);
-                        crc = (crc >> 1) ^ (0xedb88320U & mask);
-                }
-        }
+        for (uint32_t i = 0; i < bytes_len; i++)
+                crc = crc32_step_value(crc, bytes[i]);
         *crc_p = crc;
 }
 

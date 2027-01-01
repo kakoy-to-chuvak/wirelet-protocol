@@ -34,7 +34,7 @@
 #include <stdint.h>
 
 namespace wirelet {
-enum State {
+enum State : uint8_t {
         STATE_HEADER,
         STATE_LEN0,
         STATE_LEN1,
@@ -77,20 +77,20 @@ private:
         send_byte send_byte_        = nullptr;
         send_bytes send_bytes_      = nullptr;
 
-        bool tx_valid_ = false;
-        bool rx_valid_ = false;
+        bool tx_valid = false;
+        bool rx_valid = false;
 
-        void _send_stuffed(bool use_crc, uint8_t byte);
+        void send_stuffed(uint8_t byte);
 
-        void _tx_buf_add_byte_stuffed(bool use_crc, uint8_t byte);
+        void tx_buf_add_byte_stuffed(uint8_t byte);
 
-        void _tx_buf_add_byte(uint8_t byte);
+        void tx_buf_add_byte(uint8_t byte);
 
-        void _tx_add_byte(uint8_t byte);
+        void tx_add_byte(uint8_t byte);
 
-        void _tx_add_stuffed(bool use_crc, uint8_t byte);
+        void tx_add_stuffed(uint8_t byte);
 
-        void _poll_byte_unchecked(uint8_t byte);
+        void poll_byte_nocheck(uint8_t byte);
 
 public:
         Handler(wirelet::handle_frame frame_handler,
@@ -101,9 +101,16 @@ public:
                 uint8_t *tx_buf,
                 uint32_t tx_buf_len);
 
-        bool is_valid() const noexcept { return tx_valid_ || rx_valid_; }
-        bool is_tx_valid() const noexcept { return tx_valid_; }
-        bool is_rx_valid() const noexcept { return rx_valid_; }
+        // A handler owns in-flight protocol state and refers to caller-owned
+        // buffers, so copying or moving it is not supported.
+        Handler(const Handler &) = delete;
+        Handler &operator=(const Handler &) = delete;
+        Handler(Handler &&) = delete;
+        Handler &operator=(Handler &&) = delete;
+
+        bool is_valid() const noexcept { return tx_valid || rx_valid; }
+        bool is_tx_valid() const noexcept { return tx_valid; }
+        bool is_rx_valid() const noexcept { return rx_valid; }
 
         void reset();
 

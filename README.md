@@ -21,7 +21,7 @@ All multi-byte fields are transmitted in **big-endian** order.
 | Field          | Size       | Description                                      |
 |----------------|------------|--------------------------------------------------|
 | Preamble       | 3 bytes    | `0xAA 0xAA 0xAA`                                 |
-| Payload length | 2 bytes    | Number of payload bytes, `0..65535`              |
+| Payload length | 2 bytes    | Number of payload bytes, `0-65535`              |
 | Payload        | N bytes    | Application data                                 |
 | CRC-32         | 4 bytes    | CRC over length and payload                      |
 | End            | 1 byte     | `0x55`                                           |
@@ -30,12 +30,17 @@ The CRC is standard CRC-32/ISO-HDLC, compatible with `zlib.crc32` and Python's
 `binascii.crc32`. It uses the reflected polynomial `0xEDB88320`, an initial
 value of `0xFFFFFFFF`, and a final XOR with `0xFFFFFFFF`.
 
+The *frame body* is the concatenation of the payload length, payload and CRC-32
+fields. The 3-byte preamble and the end marker are not part of the body.
+
 ### Byte stuffing
 
 The frame body is escaped so that the preamble and end marker remain
 unambiguous:
 
 - After every two consecutive `0xAA` bytes in the body, insert a `0x55` byte.
+  The pair counter is then reset, so four consecutive `0xAA` bytes become
+  `AA AA 55 AA AA 55`.
 - On receive, after seeing two consecutive `0xAA` bytes, skip a following `0x55`
   byte.
 - The 3-byte preamble and the final `0x55` end marker are sent unescaped.
@@ -54,6 +59,9 @@ are transmitted as
 AA AA 55
 ```
 
+In the worst case (a body consisting only of `0xAA` bytes), stuffing adds one
+byte per two body bytes, i.e. at most 50% expansion.
+
 ### Limits and recovery
 
 - The maximum payload length is 65535 bytes.
@@ -70,6 +78,7 @@ AA AA 55
 ```text
 c/        C implementation
 cpp/      C++ implementation
+crc/      shared C/C++ CRC-32 implementation and table generator
 py/       Python implementation
 tests/    cross-language test suite
 Makefile  build and test targets
@@ -94,32 +103,57 @@ The included `Makefile` builds static libraries for both implementations:
 The generated libraries are:
 
 - `build/libwirelet.a` — C implementation.
-- `build/libwireletcpp.a` — C++ implementation, including the CRC-32 code
-  compiled as C.
+- `build/libwireletcpp.a` — C++ implementation, including the shared CRC-32
+  code from `crc/crc32.c` compiled as C.
 
 Link an application against a library with:
 
 ```bash
-cc -std=c99 -I c app.c build/libwirelet.a -o app_c
-c++ -std=c++17 -I cpp app.cpp build/libwireletcpp.a -o app_cpp
+cc -std=c99 -I c -I crc app.c build/libwirelet.a -o app_c
+c++ -std=c++17 -I cpp -I crc app.cpp build/libwireletcpp.a -o app_cpp
 ```
 
-The Makefile honors `CC`, `CXX`, `AR`, `PYTHON`, `BUILD_DIR`, `CFLAGS`,
-`CXXFLAGS`, and `CPPFLAGS`:
+The Makefile honors `CC`, `CXX`, `AR`, `PYTHON`, `BUILD_DIR`, `CRC32_TABLE_BITS`,
+`CFLAGS`, `CXXFLAGS`, and `CPPFLAGS`:
 
 ```bash
 make CC=clang CXX=clang++ -j
 ```
 
+`CRC32_TABLE_BITS` selects the CRC-32 implementation at compile time:
+
+| Value | Implementation | Lookup table size |
+|-------|----------------|-------------------|
+| `0` | Bitwise, no table | 0 bytes |
+| `4` | Nibble table (default) | 64 bytes |
+| `8` | Byte table | 1024 bytes |
+
+```bash
+make CRC32_TABLE_BITS=8 test
+make BUILD_DIR=build/crc0 CRC32_TABLE_BITS=0
+```
+
+The tables are generated in `crc/crc32_table.h` by
+`crc/gen_crc32_table.py`. Regenerate or verify them with:
+
+```bash
+make crc-table
+make crc-table-check
+```
+
+`crc/crc32_table.h` is committed to the repository, so Python is not required
+to build the C or C++ libraries.
+
 ## Usage
 
 ### C
 
-Compile `c/wirelet.c` and `c/crc32.c` with the rest of your application:
+Compile `c/wirelet.c` and the shared `crc/crc32.c` with the rest of your
+application:
 
 ```bash
-cc -std=c99 -Wall -Wextra -Wpedantic -I c \
-   c/wirelet.c c/crc32.c your_app.c -o your_app
+cc -std=c99 -Wall -Wextra -Wpedantic -I c -I crc \
+   c/wirelet.c crc/crc32.c your_app.c -o your_app
 ```
 
 Minimal example:
@@ -173,14 +207,34 @@ void wirelet_receive_byte(uint8_t byte)
 `on_frame` receives a pointer to the RX buffer. The pointer is valid only for
 the duration of the callback.
 
+`wirelet_poll_byte()` and `wirelet_poll_bytes()` return `true` when the input
+was processed and `false` otherwise:
+
+```c
+bool wirelet_poll_byte(struct wirelet_context *context, uint8_t byte);
+bool wirelet_poll_bytes(struct wirelet_context *context,
+                        const uint8_t *bytes, uint32_t bytes_len);
+```
+
+- Both return `false` without processing any bytes if `context` is `NULL` or
+  the handler has no valid RX path (`wirelet_is_rx_valid()` returns `false`).
+- `wirelet_poll_bytes()` returns `false` without processing any bytes if
+  `bytes == NULL` and `bytes_len != 0`.
+- Otherwise they return `true`. `wirelet_poll_byte()` processes one byte;
+  `wirelet_poll_bytes()` processes `bytes_len` bytes in order. An empty
+  `wirelet_poll_bytes()` call (`bytes_len == 0`) on a valid RX handler is
+  allowed, even with `bytes == NULL`, and returns `true`.
+- Partial frames are retained across calls. The frame callback is invoked when
+  a complete frame with a valid CRC is recognized.
+
 ### C++
 
-Compile `cpp/wirelet.cpp` and compile `cpp/crc32.c` as C, then link them
+Compile `cpp/wirelet.cpp` and compile `crc/crc32.c` as C, then link them
 together:
 
 ```bash
-cc -std=c99 -I cpp -c cpp/crc32.c -o crc32.o
-c++ -std=c++17 -Wall -Wextra -Wpedantic -I cpp \
+cc -std=c99 -I crc -c crc/crc32.c -o crc32.o
+c++ -std=c++17 -Wall -Wextra -Wpedantic -I cpp -I crc \
     cpp/wirelet.cpp crc32.o your_app.cpp -o your_app
 ```
 
@@ -236,6 +290,10 @@ void wirelet_receive_byte(uint8_t byte)
 The C++ constructor uses `assert` for invalid configurations in debug builds.
 Check `is_valid()`, `is_tx_valid()` or `is_rx_valid()` in release builds.
 
+`wirelet::Handler` is non-copyable and non-movable: its copy/move constructors
+and copy/move assignment operators are deleted. Pass handlers by reference or
+keep them in place.
+
 ### Python
 
 Add the `py/` directory to `PYTHONPATH` and import the `wirelet` module:
@@ -250,7 +308,7 @@ Minimal loopback example:
 from wirelet import Handler
 
 
-def on_frame(payload):
+def on_frame(payload: bytes) -> None:
     print(f"payload={payload.hex()}")
 
 
@@ -260,6 +318,41 @@ link = Handler(on_frame, None, sent.append)
 link.send_frame(b"hello")
 link.poll_bytes(b"".join(sent))
 ```
+
+The Python constructor signature is:
+
+```python
+Handler(frame_handler, send_byte, send_bytes, max_frame_len=0xFFFF)
+```
+
+- `frame_handler(payload: bytes)` is called for each complete, CRC-checked
+  frame; the payload is passed as a `bytes` copy. Pass `None` to disable
+  reception.
+- `send_byte(byte: int)` is called once per encoded byte.
+- `send_bytes(frame: bytes)` is called once with the complete encoded frame.
+- At least one of the three callbacks must be callable; otherwise the
+  constructor raises `ValueError`. Passing a non-callable callback raises
+  `TypeError`.
+- `max_frame_len` must be an integer in the range `0..65535`; the default is
+  `0xFFFF`. A non-integer raises `TypeError`, and an out-of-range value raises
+  `ValueError`.
+
+The Python implementation validates method arguments and returns `False` on
+invalid input instead of raising:
+
+- `send_frame()` and `add_data()` accept `bytes`, `bytearray` or `memoryview`
+  payloads; other types (including `int`) return `False`. `memoryview`
+  payloads are normalized to `bytes` (copied once per call); `bytes` and
+  `bytearray` are used without copying.
+- `start_frame()` requires an integer payload length in `0..65535` (booleans
+  are rejected) and returns `False` for invalid values.
+- `poll_byte()` requires an integer in `0..255` and returns `False` for
+  out-of-range or non-integer values.
+- `poll_bytes()` accepts `bytes`, `bytearray` or `memoryview` and returns
+  `False` for other types. `memoryview` inputs are normalized to `bytes`
+  (copied once per call); `bytes` and `bytearray` are used without copying.
+
+The Python module includes type annotations for its public API.
 
 ### Streaming transmission
 
@@ -345,7 +438,7 @@ bytes are emitted as the streaming calls are made.
 | Receive byte         | `wirelet_poll_byte()`      | `link.poll_byte()`      | `link.poll_byte()`      |
 | Receive bytes        | `wirelet_poll_bytes()`     | `link.poll_bytes()`     | `link.poll_bytes()`     |
 | Reset state          | `wirelet_context_reset()`  | `link.reset()`          | `link.reset()`          |
-| Validate setup       | return value of init       | `link.is_valid()`       | constructor `ValueError` |
+| Validate setup       | return value of init; `wirelet_is_valid()` and path queries | `link.is_valid()` and path queries | constructor `ValueError`/`TypeError` |
 
 ## Configuration
 
@@ -357,6 +450,11 @@ path:
 | Receive     | `frame_handler`, `rx_buf`, `rx_buf_len > 0`          |
 | Send (byte) | `send_byte`                                          |
 | Send (buf)  | `send_bytes`, `tx_buf`, `tx_buf_len > 0`             |
+
+For C, `wirelet_context_init()` returns `false` for an invalid configuration.
+The resulting capabilities can also be queried with `wirelet_is_rx_valid()`,
+`wirelet_is_tx_valid()`, and `wirelet_is_valid()`; the last returns `true` when
+at least one RX or TX path is valid.
 
 You can use `send_byte` and `send_bytes` together. If both are configured, the
 C and C++ implementations prefer the buffered `send_bytes` path when a TX
@@ -397,6 +495,9 @@ environment variables used by the runner:
 ```bash
 make CC=clang CXX=clang++ test
 CC=clang CXX=clang++ python3 tests/run_tests.py
+
+make CRC32_TABLE_BITS=8 test
+WIRELET_CRC32_TABLE_BITS=8 python3 tests/run_tests.py
 ```
 
 ### Test layout

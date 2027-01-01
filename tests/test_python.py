@@ -124,6 +124,55 @@ class WireletTests(unittest.TestCase):
         self.assertTrue(handler.poll_bytes(sent[0]))
         self.assertEqual(received, [payload])
 
+    def test_bytes_like_inputs(self):
+        for payload in (b"", b"hi", b"\xaa\x55\xaa\xaa", bytes(range(256))):
+            with self.subTest(payload_len=len(payload)):
+                expected = reference.encode(payload)
+
+                raw_payload = bytearray(2 * len(payload))
+                raw_payload[0::2] = payload
+                strided_payload = memoryview(raw_payload)[0::2]
+
+                tx_inputs = (
+                    payload,
+                    bytearray(payload),
+                    memoryview(payload),
+                    memoryview(bytearray(payload)),
+                    strided_payload,
+                )
+                for data in tx_inputs:
+                    sent = []
+                    handler = wirelet.Handler(None, None, sent.append)
+                    self.assertTrue(handler.send_frame(data))
+                    self.assertEqual(sent, [expected])
+
+                sent = []
+                handler = wirelet.Handler(None, None, sent.append)
+                self.assertTrue(handler.start_frame(len(payload)))
+                view = memoryview(payload)
+                for offset in range(0, len(payload), 7):
+                    self.assertTrue(handler.add_data(view[offset:offset + 7]))
+                self.assertTrue(handler.end_frame())
+                self.assertEqual(sent, [expected])
+
+                raw_stream = bytearray(2 * len(expected))
+                raw_stream[0::2] = expected
+                strided_stream = memoryview(raw_stream)[0::2]
+                rx_inputs = (
+                    expected,
+                    bytearray(expected),
+                    memoryview(expected),
+                    memoryview(bytearray(expected)),
+                    strided_stream,
+                )
+                if len(expected) % 2 == 0:
+                    rx_inputs += (memoryview(bytearray(expected)).cast("H"),)
+                for data in rx_inputs:
+                    received = []
+                    handler = wirelet.Handler(received.append, None, None)
+                    self.assertTrue(handler.poll_bytes(data))
+                    self.assertEqual(received, [payload])
+
     def test_clean_stream(self):
         vectors = reference.vectors()
         received = []

@@ -30,6 +30,22 @@
 #ifndef WIRELET_CRC32_H
 #define WIRELET_CRC32_H
 
+/*
+ * CRC-32 implementation selection:
+ *   0 - bitwise implementation, no lookup table
+ *   4 - nibble lookup table (16 entries, 64 bytes)
+ *   8 - byte lookup table (256 entries, 1024 bytes)
+ */
+#ifndef WIRELET_CRC32_TABLE_BITS
+#define WIRELET_CRC32_TABLE_BITS 4
+#endif
+
+#if WIRELET_CRC32_TABLE_BITS != 0 && \
+    WIRELET_CRC32_TABLE_BITS != 4 && \
+    WIRELET_CRC32_TABLE_BITS != 8
+#error "WIRELET_CRC32_TABLE_BITS must be 0, 4 or 8"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -46,7 +62,7 @@ void wirelet_crc32_finalize(uint32_t *crc);
 
 
 #ifdef __cplusplus
-} // extern "C"
+} /* extern "C" */
 #endif
 
-#endif // WIRELET_CRC32_H
+#endif /* WIRELET_CRC32_H */
